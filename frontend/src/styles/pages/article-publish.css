@@ -206,6 +206,11 @@
   gap: 4px;
 }
 
+.art-meta-optional {
+  font-weight: 400;
+  color: #94a3b8;
+}
+
 .art-select-wrap {
   position: relative;
   width: 100%;

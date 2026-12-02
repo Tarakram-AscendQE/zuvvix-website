@@ -339,14 +339,7 @@ export function ArticlePublish({ onLogout, onBackToDashboard, initialBlog, initi
       toast.warning('Please enter a title or write some content before publishing.')
       return
     }
-    if (!topic) {
-      toast.warning('Please select a Topic from the dropdown on the left.')
-      return
-    }
-    if (!type) {
-      toast.warning('Please select a Type from the dropdown on the left.')
-      return
-    }
+    // Topic and Type are optional
 
     const editorJson = editor?.getJSON() || {}
     const hashtags = (blurb.match(/#[a-zA-Z0-9_]+/g) || []).map((t) => t.replace('#', ''))
@@ -512,7 +505,7 @@ export function ArticlePublish({ onLogout, onBackToDashboard, initialBlog, initi
             {/* Dropdown 1: Topic */}
             <div className="art-meta-field">
               <label className="art-meta-label" htmlFor="art-topic-select">
-                Topic
+                Topic <span className="art-meta-optional">(optional)</span>
               </label>
               <div className="art-select-wrap">
                 <select
@@ -540,7 +533,7 @@ export function ArticlePublish({ onLogout, onBackToDashboard, initialBlog, initi
             {/* Dropdown 2: Type */}
             <div className="art-meta-field">
               <label className="art-meta-label" htmlFor="art-type-select">
-                Type
+                Type <span className="art-meta-optional">(optional)</span>
               </label>
               <div className="art-select-wrap">
                 <select
