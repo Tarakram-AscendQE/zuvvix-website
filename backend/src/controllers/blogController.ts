@@ -12,6 +12,11 @@ import {
   ICreateBlogDTO,
   IUpdateBlogDTO,
 } from '../models/Blog.js'
+import {
+  extractBlogImageFilenames,
+  findImagesUsedByOtherBlogs,
+  deleteImagesFromDb,
+} from '../services/imageStore.js'
 
 // Helper: Safely delete an uploaded image file by filename from upload directory
 async function deleteUploadedFile(filename: string): Promise<boolean> {
@@ -29,43 +34,6 @@ async function deleteUploadedFile(filename: string): Promise<boolean> {
     console.error(`[Blog Cleanup] Failed to delete image file ${filename}:`, err.message)
   }
   return false
-}
-
-// Helper: Extract all local /uploads/blogs/ filenames from a blog's cover and content
-function extractBlogImageFilenames(coverImageUrl?: string | null, content?: any): string[] {
-  const filenames = new Set<string>()
-
-  // 1. Check cover_image_url
-  if (coverImageUrl && typeof coverImageUrl === 'string') {
-    if (coverImageUrl.includes('/uploads/blogs/')) {
-      const match = coverImageUrl.match(/\/uploads\/blogs\/([a-zA-Z0-9_\-\.]+\.(?:png|jpe?g|webp|gif|svg))/i)
-      if (match && match[1]) {
-        filenames.add(path.basename(match[1]))
-      } else {
-        const base = path.basename(coverImageUrl.split('?')[0])
-        if (base && /\.(png|jpe?g|webp|gif|svg)$/i.test(base)) {
-          filenames.add(base)
-        }
-      }
-    }
-  }
-
-  // 2. Check content (whether JSON object or string)
-  if (content) {
-    try {
-      const contentStr = typeof content === 'string' ? content : JSON.stringify(content)
-      const matches = contentStr.matchAll(/\/uploads\/blogs\/([a-zA-Z0-9_\-\.]+\.(?:png|jpe?g|webp|gif|svg))/gi)
-      for (const m of matches) {
-        if (m[1]) {
-          filenames.add(path.basename(m[1]))
-        }
-      }
-    } catch {
-      // Ignore serialization issues
-    }
-  }
-
-  return Array.from(filenames)
 }
 
 // Helper: Slugify string
@@ -660,15 +628,28 @@ export async function deleteBlog(req: Request, res: Response): Promise<void> {
     // Extract all associated image filenames from cover_image_url and content
     const imageFilenames = extractBlogImageFilenames(blog.cover_image_url, blog.content)
 
-    // Delete associated physical image files from disk
-    let deletedImagesCount = 0
-    for (const filename of imageFilenames) {
-      const deleted = await deleteUploadedFile(filename)
-      if (deleted) deletedImagesCount++
-    }
-
     // Delete the blog row from the database
     await pool.execute('DELETE FROM blogs WHERE blog_id = ?', [blogId])
+
+    // Delete the article's images (database rows and any copies on disk),
+    // keeping any image that another article still uses.
+    let deletedImagesCount = 0
+    try {
+      const stillUsed = await findImagesUsedByOtherBlogs(pool, blogId, imageFilenames)
+      const toDelete = imageFilenames.filter((name) => !stillUsed.has(name))
+
+      const deletedRows = await deleteImagesFromDb(pool, toDelete)
+      let deletedFiles = 0
+      for (const filename of toDelete) {
+        if (await deleteUploadedFile(filename)) deletedFiles++
+      }
+      deletedImagesCount = Math.max(deletedRows, deletedFiles)
+      if (toDelete.length > 0) {
+        console.log(`[Blog Cleanup] Blog ${blogId}: removed ${deletedRows} image row(s) from blog_images, ${deletedFiles} file(s) from disk`)
+      }
+    } catch (cleanupErr: any) {
+      console.error(`[Blog Cleanup] Blog ${blogId} deleted, but image cleanup failed:`, cleanupErr.message)
+    }
 
     res.status(200).json({
       success: true,

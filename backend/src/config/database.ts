@@ -3,6 +3,7 @@
 
 import mysql, { Pool } from 'mysql2/promise'
 import { config } from './index.js'
+import { ensureBlogImagesTable } from '../services/imageStore.js'
 
 export let pool: Pool | null = null
 
@@ -99,5 +100,17 @@ export async function initializeDatabaseTables(): Promise<void> {
     console.log('✅ [Database] Auto-migration complete: tables & admin user verified.')
   } catch (err: any) {
     console.error('⚠️ [Database] Auto-migration notice:', err.message)
+  }
+
+  // 4. Uploaded blog images table (separate step so a failure here never affects the steps above)
+  try {
+    await ensureBlogImagesTable(pool)
+    console.log('✅ [Database] blog_images table ready: uploaded images are stored in MySQL.')
+  } catch (err: any) {
+    console.error(
+      '❌ [Database] Could not create the blog_images table. Image uploads will fail until it exists. ' +
+        'Check that the database user has the CREATE privilege, or run the CREATE TABLE statement from README.md in phpMyAdmin.',
+      err.message
+    )
   }
 }

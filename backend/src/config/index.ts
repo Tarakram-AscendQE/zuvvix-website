@@ -15,4 +15,6 @@ export const config = {
   dbName: process.env.DB_NAME || '',
   uploadDir: process.env.UPLOAD_DIR || path.resolve(process.cwd(), 'public/uploads/blogs'),
   uploadBaseUrl: process.env.UPLOAD_BASE_URL || '/uploads/blogs',
+  // Max upload size in bytes (default 15 MB). Must stay below the database's max_allowed_packet.
+  uploadMaxBytes: process.env.UPLOAD_MAX_BYTES ? parseInt(process.env.UPLOAD_MAX_BYTES, 10) : 15 * 1024 * 1024,
 }

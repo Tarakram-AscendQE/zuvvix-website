@@ -16,7 +16,9 @@
     "build:frontend": "npm run build --prefix frontend",
     "build:backend": "npm run build --prefix backend",
     "start": "npm run start --prefix backend",
-    "preview": "npm run preview --prefix frontend"
+    "preview": "npm run preview --prefix frontend",
+    "test": "npm run test --prefix backend",
+    "images:import": "npm run images:import --prefix backend --"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.6",

@@ -1,59 +1,91 @@
 // Image Upload Controller
-// Handles file uploads to GoDaddy uploads directory (/public_html/zuvvix.com/uploads/blogs) or local fallback
+// Stores uploaded blog images in the MySQL `blog_images` table (persists across redeploys).
+// Falls back to the local upload directory only when no database is configured (local dev).
 
-import { Request, Response } from 'express'
+import { Request, Response, NextFunction } from 'express'
 import multer from 'multer'
 import path from 'path'
 import fs from 'fs'
 import { config } from '../config/index.js'
+import { pool } from '../config/database.js'
+import {
+  buildImageFilename,
+  detectImageType,
+  isPacketTooLargeError,
+  saveImageToDb,
+} from '../services/imageStore.js'
 
-// Ensure destination folder exists
-function ensureUploadDir(): void {
-  try {
-    if (!fs.existsSync(config.uploadDir)) {
-      fs.mkdirSync(config.uploadDir, { recursive: true })
-    }
-  } catch (err) {
-    console.error('[Upload] Error creating upload directory:', err)
-  }
-}
+const maxMb = Math.round(config.uploadMaxBytes / (1024 * 1024))
 
-// Multer storage engine
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    ensureUploadDir()
-    cb(null, config.uploadDir)
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || '.png'
-    const safeName = path.basename(file.originalname, ext).replace(/[^\w-]/g, '')
-    const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
-    cb(null, `blog_${uniqueSuffix}_${safeName}${ext}`)
-  },
-})
-
-// File filter for images only
-const fileFilter = (req: Request, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
-  const allowed = /jpeg|jpg|png|webp|gif|svg/i
-  const isExt = allowed.test(path.extname(file.originalname).toLowerCase())
-  const isMime = allowed.test(file.mimetype)
-
-  if (isExt && isMime) {
-    cb(null, true)
-  } else {
-    cb(new Error('Only image files (JPEG, PNG, WebP, GIF, SVG) are allowed.'))
-  }
-}
-
-export const uploadMiddleware = multer({
-  storage,
-  fileFilter,
+// Files are received in memory; the real type is checked from the bytes after receipt.
+const uploadMiddleware = multer({
+  storage: multer.memoryStorage(),
   limits: {
-    fileSize: 15 * 1024 * 1024, // 15MB limit
+    fileSize: config.uploadMaxBytes,
   },
 })
 
-// HTTP POST /api/upload
+// Wraps multer so its errors become clear 4xx responses instead of a generic 500.
+export function receiveImage(req: Request, res: Response, next: NextFunction): void {
+  uploadMiddleware.single('image')(req, res, (err: any) => {
+    if (!err) return next()
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({
+        success: false,
+        message: `Image is too large. The maximum size is ${maxMb} MB.`,
+        timestamp: Date.now(),
+      })
+      return
+    }
+    res.status(400).json({
+      success: false,
+      message: err.message || 'Image upload failed.',
+      timestamp: Date.now(),
+    })
+  })
+}
+
+type StoreResult =
+  | { ok: true; filename: string; url: string; size: number; mimetype: string }
+  | { ok: false; status: number; message: string }
+
+async function storeImage(data: Buffer, originalName: string | undefined): Promise<StoreResult> {
+  if (data.length > config.uploadMaxBytes) {
+    return { ok: false, status: 413, message: `Image is too large. The maximum size is ${maxMb} MB.` }
+  }
+
+  const type = detectImageType(data)
+  if (!type) {
+    return { ok: false, status: 400, message: 'Only PNG, JPEG, WebP and GIF images are allowed.' }
+  }
+
+  const filename = buildImageFilename(originalName, type)
+
+  try {
+    if (pool) {
+      await saveImageToDb(pool, { filename, contentType: type.mime, data })
+      console.log(`[Upload] Stored ${filename} (${Math.round(data.length / 1024)} KB) in database table blog_images`)
+    } else {
+      // Local development without a database: keep the previous disk behaviour.
+      await fs.promises.mkdir(config.uploadDir, { recursive: true })
+      await fs.promises.writeFile(path.join(config.uploadDir, filename), data)
+      console.log(`[Upload] No database configured; stored ${filename} on disk in ${config.uploadDir}`)
+    }
+  } catch (err: any) {
+    if (isPacketTooLargeError(err)) {
+      return {
+        ok: false,
+        status: 413,
+        message: 'Image is too large for the database (max_allowed_packet). Please upload a smaller image.',
+      }
+    }
+    throw err
+  }
+
+  return { ok: true, filename, url: `${config.uploadBaseUrl}/${filename}`, size: data.length, mimetype: type.mime }
+}
+
+// HTTP POST /api/upload (multipart, field name "image")
 export async function uploadImage(req: Request, res: Response): Promise<void> {
   try {
     if (!req.file) {
@@ -65,28 +97,32 @@ export async function uploadImage(req: Request, res: Response): Promise<void> {
       return
     }
 
-    const publicUrl = `${config.uploadBaseUrl}/${req.file.filename}`
+    const result = await storeImage(req.file.buffer, req.file.originalname)
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, message: result.message, timestamp: Date.now() })
+      return
+    }
 
     res.status(200).json({
       success: true,
       message: 'Image uploaded successfully.',
-      filename: req.file.filename,
-      url: publicUrl,
-      size: req.file.size,
-      mimetype: req.file.mimetype,
+      filename: result.filename,
+      url: result.url,
+      size: result.size,
+      mimetype: result.mimetype,
       timestamp: Date.now(),
     })
   } catch (err: any) {
     console.error('[Upload Error]', err)
     res.status(500).json({
       success: false,
-      message: err.message || 'Image upload failed.',
+      message: 'Image upload failed.',
       timestamp: Date.now(),
     })
   }
 }
 
-// HTTP POST /api/upload/base64 (Uploads base64 data and writes image file to folder)
+// HTTP POST /api/upload/base64 (JSON { base64Data, filename? })
 export async function uploadBase64Image(req: Request, res: Response): Promise<void> {
   try {
     const { base64Data, filename } = req.body || {}
@@ -99,42 +135,29 @@ export async function uploadBase64Image(req: Request, res: Response): Promise<vo
       return
     }
 
-    ensureUploadDir()
-
-    // Extract base64 payload and extension
+    // Accept both data URIs and raw base64; the type is detected from the decoded bytes.
     const matches = base64Data.match(/^data:([A-Za-z-+/]+);base64,(.+)$/)
-    let extension = '.png'
-    let buffer: Buffer
+    const buffer = Buffer.from(matches && matches.length === 3 ? matches[2] : base64Data, 'base64')
 
-    if (matches && matches.length === 3) {
-      const mime = matches[1]
-      const extMatch = mime.split('/')[1]
-      if (extMatch) extension = `.${extMatch.replace('jpeg', 'jpg')}`
-      buffer = Buffer.from(matches[2], 'base64')
-    } else {
-      buffer = Buffer.from(base64Data, 'base64')
+    const result = await storeImage(buffer, typeof filename === 'string' ? filename : undefined)
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, message: result.message, timestamp: Date.now() })
+      return
     }
-
-    const uniqueName = `blog_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${extension}`
-    const filePath = path.join(config.uploadDir, uniqueName)
-
-    await fs.promises.writeFile(filePath, buffer)
-    const publicUrl = `${config.uploadBaseUrl}/${uniqueName}`
 
     res.status(200).json({
       success: true,
       message: 'Base64 image saved successfully.',
-      filename: uniqueName,
-      url: publicUrl,
+      filename: result.filename,
+      url: result.url,
       timestamp: Date.now(),
     })
   } catch (err: any) {
     console.error('[Upload Base64 Error]', err)
     res.status(500).json({
       success: false,
-      message: err.message || 'Failed to save base64 image.',
+      message: 'Failed to save base64 image.',
       timestamp: Date.now(),
     })
   }
 }
-
