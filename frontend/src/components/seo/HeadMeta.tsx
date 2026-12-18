@@ -1,4 +1,28 @@
-import { useEffect } from 'react'
+import { Head } from 'vite-react-ssg'
+
+interface HeadMetaProps {
+  title: string
+  description?: string
+  canonicalPath?: string
+}
+
+export function HeadMeta({ title, description, canonicalPath }: HeadMetaProps) {
+  const canonicalUrl = canonicalPath ? `https://www.zuvvix.com${canonicalPath}` : undefined
+
+  return (
+    <Head>
+      <title>{title}</title>
+      <meta property="og:title" content={title} />
+      {description && <meta name="description" content={description} />}
+      {description && <meta property="og:description" content={description} />}
+      {canonicalUrl && <link rel="canonical" href={canonicalUrl} />}
+      {canonicalUrl && <meta property="og:url" content={canonicalUrl} />}
+    </Head>
+  )
+}
+
+
+/*import { useEffect } from 'react'
 
 interface HeadMetaProps {
   title: string
@@ -33,4 +57,4 @@ export function HeadMeta({ title, description, canonicalPath }: HeadMetaProps) {
 
   return null
 }
-
+*/
