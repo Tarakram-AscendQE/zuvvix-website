@@ -1,13 +1,22 @@
 import React from 'react'
-import { RouterProvider } from 'react-router-dom'
+import { Outlet } from 'react-router-dom'
 import { Toaster } from 'sonner'
 import { ModalProvider } from '@/context/ModalContext'
-import { router } from '@/router'
+//import { router } from '@/router'
+
+/*export function App() {
+  return (
+    <ModalProvider>
+      <RouterProvider router={router} />
+      <Toaster position="top-right" richColors />
+    </ModalProvider>
+  )
+}*/
 
 export function App() {
   return (
     <ModalProvider>
-      <RouterProvider router={router} />
+      <Outlet />
       <Toaster position="top-right" richColors />
     </ModalProvider>
   )
