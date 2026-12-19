@@ -6,24 +6,26 @@ import fs from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import cors from 'cors'
+import type { RowDataPacket } from 'mysql2/promise'
 import { config } from './config/index.js'
+import { pool } from './config/database.js'
 import { apiRouter } from './routes/index.js'
 import { errorHandler } from './middleware/errorHandler.js'
 import { serveUploadedImage } from './controllers/imageController.js'
-import type { RowDataPacket } from 'mysql2/promise'
-import { pool } from './config/database.js'
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 
 // Works both from backend/src during development
 // and backend/dist after the production build.
-const frontendDistPath = path.resolve(currentDir, '../../frontend/dist')
+const defaultFrontendDistPath = path.resolve(currentDir, '../../frontend/dist')
 
 interface BlogSeoRow extends RowDataPacket {
   title: string
   slug: string
   excerpt: string | null
 }
+
+const DEFAULT_ARTICLE_DESCRIPTION = 'Read this perspective on enterprise quality operations from Zuvvix Thinking.'
 
 function escapeHtml(value: string): string {
   const entities: Record<string, string> = {
@@ -37,30 +39,55 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => entities[character])
 }
 
-function replaceMetaContent(
-  html: string,
-  attribute: 'name' | 'property',
-  key: string,
-  content: string,
-): string {
-  const pattern = new RegExp(
-    `(<meta\\b(?=[^>]*\\b${attribute}="${key}")[^>]*\\bcontent=")[^"]*(")`,
-    'i',
-  )
+// Replace the value of one attribute (`content` or `href`) on the first tag matching `selector`.
+// Throws if the tag is missing so a broken index.html is noticed.
+function replaceTagValue(html: string, tag: 'meta' | 'link', selector: string, valueAttr: 'content' | 'href', value: string): string {
+  const pattern = new RegExp(`(<${tag}\\b(?=[^>]*\\b${selector})[^>]*\\b${valueAttr}=")[^"]*(")`, 'i')
 
   if (!pattern.test(html)) {
-    throw new Error(`Missing ${attribute}="${key}" metadata in frontend/index.html`)
+    throw new Error(`Missing <${tag} ${selector}> in frontend/index.html`)
   }
 
-  return html.replace(
-    pattern,
-    (_match, before: string, after: string) =>
-      `${before}${escapeHtml(content)}${after}`,
-  )
+  return html.replace(pattern, (_match, before: string, after: string) => `${before}${escapeHtml(value)}${after}`)
 }
 
-export function createApp() {
+// Put an article's title, description and canonical URL into the page head,
+// so crawlers and link previews see them without running JavaScript.
+export function renderArticleHead(html: string, blog: Pick<BlogSeoRow, 'title' | 'slug' | 'excerpt'>, siteUrl: string): string {
+  const pageTitle = `${blog.title} | Zuvvix Thinking`
+  const canonicalUrl = `${siteUrl}/thinking/article/${encodeURIComponent(blog.slug)}/`
+  const description = blog.excerpt?.trim() || DEFAULT_ARTICLE_DESCRIPTION
+
+  const titlePattern = /<title\b[^>]*>[\s\S]*?<\/title>/i
+  if (!titlePattern.test(html)) {
+    throw new Error('Missing <title> in frontend/index.html')
+  }
+
+  html = html.replace(titlePattern, () => `<title data-rh="true">${escapeHtml(pageTitle)}</title>`)
+  html = replaceTagValue(html, 'meta', 'name="description"', 'content', description)
+  html = replaceTagValue(html, 'meta', 'property="og:title"', 'content', pageTitle)
+  html = replaceTagValue(html, 'meta', 'property="og:description"', 'content', description)
+  html = replaceTagValue(html, 'meta', 'property="og:url"', 'content', canonicalUrl)
+  html = replaceTagValue(html, 'link', 'rel="canonical"', 'href', canonicalUrl)
+  return html
+}
+
+export interface AppOptions {
+  // Folder holding the built frontend (tests point this at a fixture).
+  frontendDistPath?: string
+}
+
+export function createApp(options: AppOptions = {}) {
   const app = express()
+  const frontendDistPath = options.frontendDistPath ?? defaultFrontendDistPath
+  const indexHtmlPath = path.join(frontendDistPath, 'index.html')
+
+  // The built index.html does not change while the server runs, so read it once.
+  let indexHtml: string | null = null
+  async function readIndexHtml(): Promise<string> {
+    if (indexHtml === null) indexHtml = await fs.readFile(indexHtmlPath, 'utf-8')
+    return indexHtml
+  }
 
   // Security & Parsing Middleware
   app.use(
@@ -84,133 +111,59 @@ export function createApp() {
   // Mount Central API Router
   app.use('/api', apiRouter)
 
-  // Serve the production React frontend.
+  // Serve the production React frontend (prerendered pages carry their own canonical URLs).
   app.use(express.static(frontendDistPath))
 
-    app.get('/thinking/article/:slug', async (req, res, next) => {
-    try {
-      if (!pool) {
-        return next(new Error('Database connection is unavailable.'))
-      }
+  // Article pages: fill in the article's title, description and canonical URL server-side.
+  app.get('/thinking/article/:slug', async (req, res, next) => {
+    // Without the database (not configured, or a query error) serve the regular page instead.
+    if (!pool) return next()
 
+    let blog: BlogSeoRow | undefined
+    try {
       const isNumericId = /^\d+$/.test(req.params.slug)
       const [rows] = await pool.execute<BlogSeoRow[]>(
         isNumericId
           ? 'SELECT title, slug, excerpt FROM blogs WHERE blog_id = ? LIMIT 1'
           : 'SELECT title, slug, excerpt FROM blogs WHERE slug = ? LIMIT 1',
-        [isNumericId ? Number(req.params.slug) : req.params.slug],
+        [isNumericId ? Number(req.params.slug) : req.params.slug]
       )
+      blog = rows[0]
+    } catch (err: any) {
+      console.error('[SEO] Article lookup failed; serving the regular page:', err.message)
+      return next()
+    }
 
-      const blog = rows[0]
-      if (!blog) return next()
+    try {
+      const html = await readIndexHtml()
 
-      const indexPath = path.join(frontendDistPath, 'index.html')
-      let html = await fs.readFile(indexPath, 'utf-8')
-      const canonicalUrl =
-        `https://www.zuvvix.com/thinking/article/${encodeURIComponent(blog.slug)}/`
-      const description =
-        blog.excerpt?.trim() ||
-        'Read this perspective on enterprise quality operations from Zuvvix Thinking.'
-
-      const titlePattern = /<title\b[^>]*>[\s\S]*?<\/title>/i
-      if (!titlePattern.test(html)) {
-        throw new Error('Missing title metadata in frontend/index.html')
+      // Unknown or deleted article: real 404 (the React app shows its not-found state).
+      if (!blog) {
+        res.status(404).type('html').send(html)
+        return
       }
 
-      html = html.replace(
-        titlePattern,
-        () => `<title data-rh="true">${escapeHtml(`${blog.title} | Zuvvix Thinking`)}</title>`,
-      )
-
-      html = replaceMetaContent(html, 'name', 'description', description)
-      html = replaceMetaContent(html, 'property', 'og:title', `${blog.title} | Zuvvix Thinking`)
-      html = replaceMetaContent(html, 'property', 'og:description', description)
-      html = replaceMetaContent(html, 'property', 'og:url', canonicalUrl)
-
-      const canonicalPattern =
-        /(<link\b(?=[^>]*\brel="canonical")[^>]*\bhref=")[^"]*(")/i
-
-      if (!canonicalPattern.test(html)) {
-        throw new Error('Missing canonical metadata in frontend/index.html')
+      let pageHtml = html
+      try {
+        pageHtml = renderArticleHead(html, blog, config.siteUrl)
+      } catch (err: any) {
+        console.error('[SEO] Could not add article metadata; serving the regular page:', err.message)
       }
-
-      html = html.replace(
-        canonicalPattern,
-        (_match, before: string, after: string) =>
-          `${before}${escapeHtml(canonicalUrl)}${after}`,
-      )
-
-      res.type('html').send(html)
+      res.type('html').send(pageHtml)
     } catch (error) {
       next(error)
     }
   })
 
   // React Router fallback: send the frontend for website routes.
-  /*app.get('*', (req, res, next) => {
+  app.get('*', (req, res, next) => {
     // Don't return the React page for unknown API endpoints.
     if (req.path === '/api' || req.path.startsWith('/api/')) {
       return next()
     }
 
-    res.sendFile(path.join(frontendDistPath, 'index.html'))
-  })*/
-
-      // React Router fallback: send the frontend for website routes.
- /* app.get('*', async (req, res, next) => {
-    // Don't return the React page for unknown API endpoints.
-    if (req.path === '/api' || req.path.startsWith('/api/')) {
-      return next()
-    }*/
-
-        // Serve pre-rendered pages and assets.
-  //app.use(express.static(frontendDistPath))
-
-  // Give other website paths a path-specific canonical URL.
-  app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) {
-      return next()
-    }
-
-    try {
-      const indexPath = path.join(frontendDistPath, 'index.html')
-      let html = await fs.readFile(indexPath, 'utf-8')
-      const canonicalUrl = `https://www.zuvvix.com${req.path}`
-
-      html = html
-        .replace(
-          /(<link\b(?=[^>]*\brel="canonical")[^>]*\bhref=")[^"]*(")/i,
-          (_match, before: string, after: string) =>
-            `${before}${escapeHtml(canonicalUrl)}${after}`,
-        )
-        .replace(
-          /(<meta\b(?=[^>]*\bproperty="og:url")[^>]*\bcontent=")[^"]*(")/i,
-          (_match, before: string, after: string) =>
-            `${before}${escapeHtml(canonicalUrl)}${after}`,
-        )
-
-      res.type('html').send(html)
-    } catch (error) {
-      next(error)
-    }
+    res.sendFile(indexHtmlPath)
   })
-
-   /* const indexPath = path.join(frontendDistPath, 'index.html')
-    let html = await fs.readFile(indexPath, 'utf-8')
-    const canonicalUrl = `https://www.zuvvix.com${req.path}`
-
-    html = html
-      .replace(
-        /(<link[^>]*rel="canonical"[^>]*href=")[^"]*(")/i,
-        `$1${canonicalUrl}$2`
-      )
-      .replace(
-        /(<meta[^>]*property="og:url"[^>]*content=")[^"]*(")/i,
-        `$1${canonicalUrl}$2`
-      )
-
-    res.type('html').send(html)
-  })*/
 
   // Global Error Handler
   app.use(errorHandler)
