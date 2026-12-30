@@ -97,6 +97,7 @@ p{margin:0}
   .mnav:not([hidden]){display:block}
   .mnav a{display:block;padding:13px 0;border-bottom:1px solid var(--rule);color:var(--navy);text-decoration:none;font-weight:500;font-size:17px}
   .mnav .btn{margin-top:18px;width:100%}
+  .mnav a.btn-primary{padding-left:8px}
 }
 
 /* ---------- Section frame ---------- */

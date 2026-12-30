@@ -2,8 +2,13 @@
 import 'dotenv/config'
 import { connectDatabase } from './config/database.js'
 import { createApp } from './app.js'
+import compression from 'compression';
+
+
 
 const app = createApp()
+
+app.use(compression());
 
 const port = process.env.PORT || 3000
 
